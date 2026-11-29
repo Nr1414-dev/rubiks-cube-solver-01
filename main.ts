@@ -2,7 +2,8 @@
 // Kociemba two-phase, written from scratch in this session: cubie model,
 // twist/flip/slice + corner/edge permutation coordinates, move tables and
 // pruning tables generated at run time by BFS, IDA* search in both phases,
-// six whole-cube axes plus the inverse cube, node-count budgets only
+// three whole-cube axis pairs plus the inverse cube (six search variants —
+// one ordering per axis-pair class), node-count budgets only
 // (no clock, no unseeded random) so two runs are byte-identical.
 // Node 22, standard library only, no network, no npm.
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -336,6 +337,19 @@ for (let d = 0; d < 33; d++) {
   ORD1_H.push(new Int8Array(18)); ORD1_M.push(new Int8Array(18));
   ORD2_H.push(new Int8Array(18)); ORD2_M.push(new Int8Array(18));
 }
+// Lehmer code of n values read from an Int8Array at offset off, with no
+// allocation (subtracting a constant from all values preserves order, so
+// the middle-edge values 8..11 read at offset 8 encode directly).
+function lehmerEncodeView(a, off, n) {
+  let code = 0;
+  for (let i = 0; i < n; i++) {
+    let smaller = 0;
+    const v = a[off + i];
+    for (let j = i + 1; j < n; j++) if (a[off + j] < v) smaller++;
+    code += smaller * FACT[n - 1 - i];
+  }
+  return code;
+}
 
 function dfs2(cp, ep, mp, depth, maxD, prevFace) {
   if (gAbort || gD2Abort) return false;
@@ -412,8 +426,8 @@ function dfs1(tw, fl, sl, cp, depth, maxD1, totalLimit, prevFace) {
       for (let i = 0; i < 12; i++) { gTmpEp[i] = gReplayEp[i]; gTmpEo[i] = gReplayEo[i]; }
       for (let i = 0; i < 12; i++) { gReplayEp[i] = gTmpEp[src[i]]; gReplayEo[i] = gTmpEo[src[i]] ^ flp[i]; }
     }
-    const ep = lehmerEncode([gReplayEp[0], gReplayEp[1], gReplayEp[2], gReplayEp[3], gReplayEp[4], gReplayEp[5], gReplayEp[6], gReplayEp[7]], 8);
-    const mp = lehmerEncode([gReplayEp[8] - 8, gReplayEp[9] - 8, gReplayEp[10] - 8, gReplayEp[11] - 8], 4);
+    const ep = lehmerEncodeView(gReplayEp, 0, 8);
+    const mp = lehmerEncodeView(gReplayEp, 8, 4);
     const rem = totalLimit - depth;
     if (rem >= 0) {
       gD2Limit = gNodes + DFS2_SUB_BUDGET; gD2Abort = false;
@@ -537,31 +551,39 @@ function mapMovesBack(moves, axis) {
 
 // ---------------------------------------------------------------------------
 // Per-cube solving. Two stages, all budgets in node counts:
-//  Stage 1 (cheap breadth): 12 variants (6 axes x {cube, inverse}) tried at
-//    short totals with shallow phase-1 depth. Exhaustion at depth 10 costs
-//    ~15-60k nodes, at depth 11 ~70-400k, so a full sweep is affordable
-//    and usually finds 16-19 move solutions.
+//  Stage 1 (cheap breadth): 6 variants (3 axis pairs x {cube, inverse})
+//    tried at short totals with shallow phase-1 depth. Exhaustion at depth
+//    10 costs ~15-60k nodes, at depth 11 ~70-400k, so a full sweep is
+//    affordable and usually finds 16-19 move solutions.
 //  Stage 2 (deep): the best 1-2 variants per cube at phase-1 depth 12,
 //    for cubes still at 19+ moves. Worst cubes first.
 //  Fallback: a deep single-axis attempt, then an empty (format-valid) answer.
 // ---------------------------------------------------------------------------
 const STAGE1_PAIRS = [[15, 10, 150000], [16, 10, 150000], [17, 11, 400000], [18, 11, 400000], [19, 11, 400000], [20, 11, 400000]];
-const TOTAL_NODE_BUDGET = 60000000;
+const TOTAL_NODE_BUDGET = 70000000;
 const STAGE1_CUBE_CAP = 5000000;
-const STAGE2_CUBE_CAP = 16000000;
+const STAGE2_CUBE_CAP = 10000000;
 const STAGE2_ATTEMPT_BUDGET = 3000000;
 const FALLBACK_TOTAL = 26;
 const FALLBACK_MAXD1 = 15;
 const FALLBACK_BUDGET = 3000000;
 
-// Twelve search variants for one cube: six whole-cube axes, each on the
-// cube and on its inverse (a solution of the inverse, inverted, solves
-// the cube, and its search tree is different).
+// Six search variants for one cube: three whole-cube axis pairs, each on
+// the cube and on its inverse (a solution of the inverse, inverted, solves
+// the cube, and its search tree is different). Only ONE ordering per
+// axis pair is tried (axes 0, 2, 4): the two orderings of a pair have
+// identical exhaustion node counts and identical found/not-found on every
+// cube measured, so the second ordering only doubles the sweep cost.
+// The three axis pairs x {cube, inverse} are the six genuinely different
+// searches; a rotation or reflection can add no new one at a fixed
+// (total, phase-1 depth), because the move pruning is complete and the
+// pruning tables are exact BFS distances.
 function buildVariants(cube) {
   const variants = [];
   const facelets = toFacelets(cube);
   const invFacelets = toFacelets(invertCubie(cube));
   for (let ai = 0; ai < AXES.length; ai++) {
+    if (ai % 2 === 1) continue; // one ordering per axis-pair class
     const axis = AXES[ai];
     const tc = fromFacelets(transformFacelets(facelets, axis));
     if (tc) variants.push({ cube: tc, mapBack: (mv) => mapMovesBack(mv, axis), axis: ai, inv: false });
@@ -631,9 +653,13 @@ function stage2(cube, best, bestLen, order, budgetLeft) {
   // Creation order: the stage-1 per-variant lengths are NOT a reliable
   // ranking (a variant tried after the incumbent improved never gets its
   // own length recorded — its pairs are cut off — so len-order would bury
-  // late winners). Winners are spread over all 12 variants.
+  // late winners). Winners are spread over all 6 variants.
   for (const { v } of order) {
-    if (bestLen <= 17) break;
+    if (v.axis % 2 === 1) continue; // one ordering per axis-pair class
+    // Floor 16 (not 17): a cube that just improved to 17 may improve again
+    // to 16 in the same pass; the per-cube cap bounds the cost. 15 is not
+    // chased: depth-12 ceiling probes show no 15 exists for a 16-cube.
+    if (bestLen <= 16) break;
     if (spent >= cap) break;
     const per = Math.min(STAGE2_ATTEMPT_BUDGET, cap - spent);
     const r = attempt(v.cube, bestLen - 1, 12, per);
@@ -641,6 +667,26 @@ function stage2(cube, best, bestLen, order, budgetLeft) {
     if (r.moves) {
       const mv = v.mapBack(r.moves);
       if (mv.length < bestLen) { bestLen = mv.length; best = mv; }
+      // Re-try the SAME variant at the new lower target while it keeps
+      // finding: the class that just found is the cheapest path to a second
+      // improvement (a 16 lives on the same variant as its 17, and that
+      // variant is never revisited by a single-pass loop). The re-try is
+      // bounded by the floor and the global budget, not the per-cube cap,
+      // so a late find still gets its re-try.
+      while (bestLen > 16) {
+        if (budgetLeft - spent <= 20000) break;
+        const per2 = Math.min(STAGE2_ATTEMPT_BUDGET, budgetLeft - spent);
+        const r2 = attempt(v.cube, bestLen - 1, 12, per2);
+        spent += r2.nodes;
+        if (!r2.moves) break;
+        const mv2 = v.mapBack(r2.moves);
+        if (mv2.length >= bestLen) break;
+        bestLen = mv2.length; best = mv2;
+      }
+      // Stop this cube after the finder re-try: the remaining variants are
+      // "cold" and the budget is better spent on other cubes' first
+      // improvements.
+      break;
     }
   }
   return { best, bestLen, spent };
